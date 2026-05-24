@@ -7,7 +7,7 @@ import networkx as nx
 
 from graphcode.parser import parse_file
 from graphcode.analyzer import build_topology, compress_topology, run_analysis_and_store
-from graphcode.db import init_db, save_graph_to_db, load_graph_from_db, clear_db, DB_FILE
+from graphcode.db import init_db, save_graph_to_db, load_graph_from_db, clear_db, DB_FILE, get_db_connection
 from graphcode.auth import save_auth, load_auth, purge_auth, AUTH_FILE
 
 class TestGraphCode(unittest.TestCase):
@@ -333,6 +333,112 @@ public class AppController {
         loaded_nodes, _, _ = load_graph_from_db()
         self.assertEqual(len(loaded_nodes), 1)
         self.assertEqual(loaded_nodes[0]["id"], "b1")
+
+    def test_permission_evaluation(self):
+        """Verify the rule engine correctly authorizes or denies staged changes."""
+        from graphcode.sync_controller import evaluate_permissions, DEFAULT_RULES
+        import json
+        
+        # Write custom rules
+        rules_file = self.test_dir / ".graphcode_rules.json"
+        custom_rules = {
+            "protected_paths": ["prod_config", "confidential"],
+            "max_file_size_bytes": 1000,
+            "blocked_extensions": [".bin"]
+        }
+        with open(rules_file, "w") as f:
+            json.dump(custom_rules, f)
+            
+        # Test Case 1: Permitted file
+        self.py_file_1.write_text("def allowed(): pass")
+        approved, violations = evaluate_permissions(["math_utils.py"], self.test_dir)
+        self.assertTrue(approved)
+        self.assertEqual(len(violations), 0)
+        
+        # Test Case 2: Protected path violation
+        protected_dir = self.test_dir / "prod_config"
+        protected_dir.mkdir(exist_ok=True)
+        conf_file = protected_dir / "db.json"
+        conf_file.write_text("{}")
+        approved, violations = evaluate_permissions(["prod_config/db.json"], self.test_dir)
+        self.assertFalse(approved)
+        self.assertTrue(any("protected" in v for v in violations))
+        
+        # Test Case 3: Blocked extension violation
+        bin_file = self.test_dir / "app.bin"
+        bin_file.write_text("0101")
+        approved, violations = evaluate_permissions(["app.bin"], self.test_dir)
+        self.assertFalse(approved)
+        self.assertTrue(any("extension" in v for v in violations))
+        
+        # Test Case 4: File size violation
+        large_file = self.test_dir / "large.py"
+        large_file.write_text("A" * 2000)
+        approved, violations = evaluate_permissions(["large.py"], self.test_dir)
+        self.assertFalse(approved)
+        self.assertTrue(any("exceeds" in v for v in violations))
+
+    def test_incremental_sync(self):
+        """Verify that files are dynamically and incrementally parsed and synced into SQLite."""
+        from graphcode.sync_controller import incrementally_sync_codebase
+        init_db()
+        
+        # Initial index simulation
+        f_path_str = str(self.py_file_1)
+        nodes = [
+            {"id": f_path_str, "name": "math_utils.py", "path": f_path_str, "type": "module", "dense_summary": "", "code_content": self.py_file_1.read_text()},
+            {"id": f"{f_path_str}::add", "name": "add", "path": f_path_str, "type": "function", "dense_summary": "", "code_content": ""}
+        ]
+        edges = []
+        metadata = {"indexed_path": str(self.test_dir)}
+        save_graph_to_db(nodes, edges, metadata, str(self.test_dir))
+        
+        # Modify py_file_1
+        self.py_file_1.write_text("""
+def add(a, b):
+    return a + b
+
+def subtract(a, b):
+    return a - b
+""", encoding="utf-8")
+        
+        # Trigger sync on math_utils.py
+        rel_path = "math_utils.py"
+        success = incrementally_sync_codebase([rel_path], str(self.test_dir))
+        self.assertTrue(success)
+        
+        # Reload and check that new function 'subtract' is added and active
+        loaded_nodes, _, _ = load_graph_from_db(str(self.test_dir))
+        node_ids = {n["id"] for n in loaded_nodes}
+        self.assertIn(f"{f_path_str}::add", node_ids)
+        self.assertIn(f"{f_path_str}::subtract", node_ids)
+        
+        # Verify file registry tracking
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, sync_status FROM file_registry WHERE project_path = ?", (str(self.test_dir),))
+        row = cursor.fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["file_path"], "math_utils.py")
+        self.assertEqual(row["sync_status"], "approved")
+        conn.close()
+
+    def test_git_hook_installation(self):
+        """Verify pre-commit hook installer creates the executable hook inside target git repository."""
+        mock_git_dir = self.test_dir / ".git"
+        mock_git_dir.mkdir(exist_ok=True)
+        
+        # Trigger installer function logic via CLI mock wrapper or direct import
+        from typer.testing import CliRunner
+        from graphcode.cli import app
+        
+        runner = CliRunner()
+        result = runner.invoke(app, ["install-hook", str(self.test_dir)])
+        self.assertEqual(result.exit_code, 0)
+        
+        hook_file = mock_git_dir / "hooks" / "pre-commit"
+        self.assertTrue(hook_file.exists())
+        self.assertTrue(os.access(hook_file, os.X_OK))
 
 if __name__ == "__main__":
     unittest.main()
