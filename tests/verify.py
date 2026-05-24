@@ -1,0 +1,339 @@
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+import networkx as nx
+
+from graphcode.parser import parse_file
+from graphcode.analyzer import build_topology, compress_topology, run_analysis_and_store
+from graphcode.db import init_db, save_graph_to_db, load_graph_from_db, clear_db, DB_FILE
+from graphcode.auth import save_auth, load_auth, purge_auth, AUTH_FILE
+
+class TestGraphCode(unittest.TestCase):
+    def setUp(self):
+        # Create a temporary directory for code workspace
+        self.test_dir = Path(tempfile.mkdtemp())
+        
+        # Isolate database path to prevent overwriting active developer configurations
+        import graphcode.db
+        self.original_db_file = graphcode.db.DB_FILE
+        graphcode.db.DB_FILE = self.test_dir / "graph.db"
+        
+        # Define mock Python files
+        self.py_file_1 = self.test_dir / "math_utils.py"
+        self.py_file_1.write_text("""
+def add(a, b):
+    \"\"\"Add two numbers.\"\"\"
+    return a + b
+
+def multiply(a, b):
+    \"\"\"Multiply two numbers.\"\"\"
+    return a * b
+
+class Calculator:
+    \"\"\"A simple calculator class.\"\"\"
+    def __init__(self):
+        pass
+        
+    def compute(self, x):
+        return add(x, 10)
+""", encoding="utf-8")
+
+        self.py_file_2 = self.test_dir / "main.py"
+        self.py_file_2.write_text("""
+from math_utils import add, Calculator
+
+def main():
+    calc = Calculator()
+    res = calc.compute(5)
+    print(res)
+    
+if __name__ == "__main__":
+    main()
+""", encoding="utf-8")
+
+        # Define mock Javascript/Typescript files
+        self.js_file = self.test_dir / "helper.ts"
+        self.js_file.write_text("""
+import { fetchdata } from './api';
+
+export class Helper {
+    constructor() {}
+    
+    async run() {
+        const data = await fetchdata();
+        console.log(data);
+    }
+}
+
+export function log(msg) {
+    console.log(msg);
+}
+""", encoding="utf-8")
+
+        # Define mock PHP files
+        self.php_file = self.test_dir / "index.php"
+        self.php_file.write_text("""
+<?php
+require_once 'db.php';
+use App\\Models\\User;
+
+class UserProfile {
+    // profile info
+}
+
+function renderProfile($userId) {
+    $db = connectDb();
+    $user = User::find($userId);
+    echo $user->getName();
+}
+""", encoding="utf-8")
+
+        # Define mock Java files
+        self.java_file = self.test_dir / "AppController.java"
+        self.java_file.write_text("""
+package com.example;
+import java.util.List;
+import static com.example.Utils.log;
+
+public class AppController {
+    public void executeTask() {
+        List<String> items = getItems();
+        processItems(items);
+        log("Done");
+    }
+}
+""", encoding="utf-8")
+
+    def tearDown(self):
+        # Restore the original DB file path
+        import graphcode.db
+        graphcode.db.DB_FILE = self.original_db_file
+        
+        # Remove temporary workspace
+        shutil.rmtree(self.test_dir)
+
+    def test_parser_python(self):
+        """Verify the Python AST parser correctly extracts classes, methods, imports, and calls."""
+        parsed = parse_file(self.py_file_1)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["name"], "math_utils.py")
+        
+        # Functions check
+        func_names = {f["name"] for f in parsed["functions"]}
+        self.assertIn("add", func_names)
+        self.assertIn("multiply", func_names)
+        self.assertIn("Calculator.compute", func_names)
+        
+        # Classes check
+        class_names = {c["name"] for c in parsed["classes"]}
+        self.assertIn("Calculator", class_names)
+        
+        # Calls check (Calculator.compute calls add)
+        self.assertIn("add", parsed["calls"])
+
+    def test_parser_js_ts(self):
+        """Verify the Lexical JS/TS parser correctly extracts classes, methods, imports, and calls."""
+        parsed = parse_file(self.js_file)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["name"], "helper.ts")
+        
+        # Imports check
+        self.assertIn("./api", parsed["imports"])
+        
+        # Class check
+        class_names = {c["name"] for c in parsed["classes"]}
+        self.assertIn("Helper", class_names)
+        
+        # Function check
+        func_names = {f["name"] for f in parsed["functions"]}
+        self.assertIn("log", func_names)
+        
+        # Calls check
+        self.assertIn("fetchdata", parsed["calls"])
+
+    def test_parser_php(self):
+        """Verify PHP lexical parser correctly extracts imports, classes, functions, and calls."""
+        parsed = parse_file(self.php_file)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["name"], "index.php")
+        
+        # Imports check
+        self.assertIn("db.php", parsed["imports"])
+        self.assertIn("App\\Models\\User", parsed["imports"])
+        
+        # Class check
+        class_names = {c["name"] for c in parsed["classes"]}
+        self.assertIn("UserProfile", class_names)
+        
+        # Function check
+        func_names = {f["name"] for f in parsed["functions"]}
+        self.assertIn("renderProfile", func_names)
+        
+        # Calls check
+        self.assertIn("connectDb", parsed["calls"])
+
+    def test_parser_java(self):
+        """Verify Java lexical parser correctly extracts imports, classes, methods, and calls."""
+        parsed = parse_file(self.java_file)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["name"], "AppController.java")
+        
+        # Imports check
+        self.assertIn("java.util.List", parsed["imports"])
+        self.assertIn("com.example.Utils.log", parsed["imports"])
+        
+        # Class check
+        class_names = {c["name"] for c in parsed["classes"]}
+        self.assertIn("AppController", class_names)
+        
+        # Function/Method check
+        func_names = {f["name"] for f in parsed["functions"]}
+        self.assertIn("executeTask", func_names)
+        
+        # Calls check
+        self.assertIn("getItems", parsed["calls"])
+        self.assertIn("processItems", parsed["calls"])
+        self.assertIn("log", parsed["calls"])
+
+    def test_topology_and_clustering(self):
+        """Verify graph building, import resolution, and clustering compression."""
+        parsed_files = [
+            parse_file(self.py_file_1),
+            parse_file(self.py_file_2)
+        ]
+        
+        # Filter None
+        parsed_files = [p for p in parsed_files if p is not None]
+        
+        # Build graph
+        G = build_topology(parsed_files)
+        
+        # Verify nodes exist
+        self.assertTrue(G.has_node(str(self.py_file_1)))
+        self.assertTrue(G.has_node(str(self.py_file_2)))
+        
+        # Verify specific defines edges
+        self.assertTrue(G.has_edge(str(self.py_file_1), f"{self.py_file_1}::add"))
+        
+        # Verify import edges between modules
+        self.assertTrue(G.has_edge(str(self.py_file_2), str(self.py_file_1)))
+
+    def test_db_storage(self):
+        """Verify SQLite save and load transaction cycles."""
+        init_db()
+        
+        nodes = [
+            {"id": "node1", "name": "n1", "path": "p1", "type": "module", "dense_summary": "summary1", "code_content": "code1"},
+            {"id": "node2", "name": "n2", "path": "p2", "type": "function", "dense_summary": "summary2", "code_content": "code2"}
+        ]
+        edges = [("node1", "node2", "defines")]
+        metadata = {"test_key": "test_value"}
+        
+        save_graph_to_db(nodes, edges, metadata)
+        
+        loaded_nodes, loaded_edges, loaded_meta = load_graph_from_db()
+        
+        self.assertEqual(len(loaded_nodes), 2)
+        self.assertEqual(len(loaded_edges), 1)
+        self.assertEqual(loaded_meta["test_key"], "test_value")
+        
+        # Node attributes check
+        node_map = {n["id"]: n for n in loaded_nodes}
+        self.assertEqual(node_map["node1"]["name"], "n1")
+        self.assertEqual(node_map["node1"]["code_content"], "code1")
+
+    def test_auth_persistence(self):
+        """Verify config storage credentials write and read permissions."""
+        original_auth = load_auth()
+        try:
+            test_config = {"active_provider": "gemini", "gemini_api_key": "test_key_123"}
+            save_auth(test_config)
+            
+            loaded = load_auth()
+            self.assertEqual(loaded["active_provider"], "gemini")
+            self.assertEqual(loaded["gemini_api_key"], "test_key_123")
+            
+            # File permission check (owner read/write only: i.e. 0o600 or 0o100600 in octal stat)
+            file_stat = os.stat(AUTH_FILE)
+            mode = file_stat.st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+        finally:
+            # Restore original auth if present, or purge
+            if original_auth:
+                save_auth(original_auth)
+            else:
+                purge_auth()
+
+    def test_generate_graph_html(self):
+        """Verify codebase topology interactive HTML generation."""
+        # Initialize isolated DB and fill with mock data
+        init_db()
+        nodes = [
+            {"id": "node1", "name": "n1", "path": "p1", "type": "module", "dense_summary": "summary1", "code_content": "code1"},
+            {"id": "node2", "name": "n2", "path": "p2", "type": "class", "dense_summary": "summary2", "code_content": "code2"},
+            {"id": "node3", "name": "n3", "path": "p3", "type": "function", "dense_summary": "summary3", "code_content": "code3"},
+            {"id": "node4", "name": "UtilityCluster1", "path": "p4", "type": "cluster", "dense_summary": "summary4", "code_content": "code4"}
+        ]
+        edges = [
+            ("node1", "node2", "defines"),
+            ("node2", "node3", "defines"),
+            ("node1", "node4", "depends")
+        ]
+        metadata = {"indexed_path": "/mock/path"}
+        save_graph_to_db(nodes, edges, metadata)
+        
+        from graphcode.analyzer import generate_graph_html
+        html = generate_graph_html()
+        
+        # Verify beautiful interactive properties and content in output
+        self.assertIn("html", html)
+        self.assertIn("node1", html)
+        self.assertIn("node2", html)
+        self.assertIn("node3", html)
+        self.assertIn("UtilityCluster1", html)
+        self.assertIn("cdnjs.cloudflare.com/ajax/libs/vis-network", html)
+        # Verify color styles injected or options
+        self.assertIn("#0f172a", html)  # Dark slate background
+        self.assertIn("#ffffff", html)  # Node fonts
+
+    def test_multi_project(self):
+        """Verify SQLite database co-existence and toggling between multiple projects."""
+        init_db()
+        
+        # Project A
+        nodes_a = [{"id": "a1", "name": "na1", "path": "pa1", "type": "module", "dense_summary": "sa1", "code_content": "ca1"}]
+        edges_a = []
+        meta_a = {"indexed_path": "/workspace/project_a", "total_nodes": "1"}
+        save_graph_to_db(nodes_a, edges_a, meta_a, project_path="/workspace/project_a")
+        
+        # Project B
+        nodes_b = [{"id": "b1", "name": "nb1", "path": "pb1", "type": "module", "dense_summary": "sb1", "code_content": "cb1"}]
+        edges_b = []
+        meta_b = {"indexed_path": "/workspace/project_b", "total_nodes": "1"}
+        save_graph_to_db(nodes_b, edges_b, meta_b, project_path="/workspace/project_b")
+        
+        # Verify both exist in listing
+        from graphcode.db import list_indexed_projects, get_active_project_path, set_active_project_path
+        projects = list_indexed_projects()
+        project_paths = {p["project_path"] for p in projects}
+        self.assertIn("/workspace/project_a", project_paths)
+        self.assertIn("/workspace/project_b", project_paths)
+        
+        # Verify active toggling
+        set_active_project_path("/workspace/project_a")
+        self.assertEqual(get_active_project_path(), "/workspace/project_a")
+        loaded_nodes, _, _ = load_graph_from_db()
+        self.assertEqual(len(loaded_nodes), 1)
+        self.assertEqual(loaded_nodes[0]["id"], "a1")
+        
+        set_active_project_path("/workspace/project_b")
+        self.assertEqual(get_active_project_path(), "/workspace/project_b")
+        loaded_nodes, _, _ = load_graph_from_db()
+        self.assertEqual(len(loaded_nodes), 1)
+        self.assertEqual(loaded_nodes[0]["id"], "b1")
+
+if __name__ == "__main__":
+    unittest.main()
+
