@@ -423,6 +423,62 @@ def subtract(a, b):
         self.assertEqual(row["sync_status"], "approved")
         conn.close()
 
+    def test_lazy_and_background_centrality(self):
+        """Verify that centrality recalculation can be done in the background/lazily."""
+        from graphcode.analyzer import calculate_and_save_centrality, check_and_lazy_recalculate_centrality, get_top_hubs
+        init_db()
+        
+        f_path_str = str(self.py_file_1)
+        nodes = [
+            {"id": f_path_str, "name": "math_utils.py", "path": f_path_str, "type": "module", "dense_summary": "Type: module | Name: math_utils.py | Centrality: PageRank=0.0000, Degree=0.0000\nOld summary", "code_content": self.py_file_1.read_text()},
+            {"id": f"{f_path_str}::add", "name": "add", "path": f_path_str, "type": "function", "dense_summary": "Type: function | Name: add | Centrality: PageRank=0.0000, Degree=0.0000\nOld summary", "code_content": ""}
+        ]
+        edges = [(f_path_str, f"{f_path_str}::add", "defines")]
+        metadata = {"indexed_path": str(self.test_dir)}
+        
+        # Save placeholder graph
+        save_graph_to_db(nodes, edges, metadata, str(self.test_dir))
+        
+        # 1. Verify get_top_hubs lazily recalculates centrality and returns non-zero PageRank
+        hubs = get_top_hubs(limit=2, project_path=str(self.test_dir))
+        self.assertEqual(len(hubs), 2)
+        
+        # The PageRank should now be recalculated and non-zero
+        import re
+        pr_match = re.search(r"PageRank=(\d+\.\d+)", hubs[0]["dense_summary"])
+        self.assertIsNotNone(pr_match)
+        self.assertGreater(float(pr_match.group(1)), 0.0)
+
+    def test_atomic_file_registry_transaction(self):
+        """Verify that file registry updates are done atomically inside the transaction."""
+        init_db()
+        
+        nodes = [
+            {"id": "n1", "name": "n1", "path": "p1", "type": "module", "dense_summary": "", "code_content": ""}
+        ]
+        edges = []
+        metadata = {"indexed_path": "/mock/proj"}
+        
+        updates = [
+            {"file_path": "file1.py", "content_hash": "hash123", "editor_origin": "git", "sync_status": "approved"}
+        ]
+        
+        # Save with registry updates
+        save_graph_to_db(nodes, edges, metadata, "/mock/proj", file_registry_updates=updates)
+        
+        # Verify both table writes succeeded
+        loaded_nodes, _, _ = load_graph_from_db("/mock/proj")
+        self.assertEqual(len(loaded_nodes), 1)
+        
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, content_hash FROM file_registry WHERE project_path = ?", ("/mock/proj",))
+        row = cursor.fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["file_path"], "file1.py")
+        self.assertEqual(row["content_hash"], "hash123")
+        conn.close()
+
     def test_git_hook_installation(self):
         """Verify pre-commit hook installer creates the executable hook inside target git repository."""
         mock_git_dir = self.test_dir / ".git"

@@ -167,6 +167,9 @@ def run_chat_repl():
         console.print("[bold red]Error: No indexed database found. Please run 'graphcode index <path>' before starting chat.[/bold red]")
         return
         
+    from graphcode.analyzer import check_and_lazy_recalculate_centrality
+    nodes = check_and_lazy_recalculate_centrality(nodes)
+        
     console.print(Panel(
         f"[bold green]GraphCode Interactive Chat REPL Ready[/bold green]\n"
         f"Indexed Workspace: [yellow]{metadata.get('indexed_path')}[/yellow]\n"

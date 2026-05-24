@@ -380,6 +380,100 @@ def run_analysis_and_store(root_path: Path) -> Tuple[int, int]:
     return len(db_nodes), len(db_edges)
 
 
+def calculate_and_save_centrality(project_path: str = None):
+    """
+    Recalculate PageRank and Degree Centrality on the stored compressed graph,
+    and update the node dense summaries in a single ACID transaction.
+    """
+    from graphcode.db import get_db_connection, load_graph_from_db, get_active_project_path
+    
+    if not project_path:
+        project_path = get_active_project_path()
+    if not project_path:
+        return
+        
+    nodes, edges, metadata = load_graph_from_db(project_path)
+    if not nodes:
+        return
+        
+    # Reconstruct compressed graph from stored nodes and edges
+    G_compressed = nx.DiGraph()
+    for n in nodes:
+        G_compressed.add_node(n["id"], **n)
+    for src, dst, rel in edges:
+        G_compressed.add_edge(src, dst, relationship=rel)
+        
+    # Calculate centralities
+    try:
+        pagerank = nx.pagerank(G_compressed, alpha=0.85)
+    except Exception:
+        pagerank = {node: 1.0 for node in G_compressed.nodes()}
+    degree_centrality = nx.degree_centrality(G_compressed)
+    
+    # Update dense summary of each node in database
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        for n in nodes:
+            node_id = n["id"]
+            pr = pagerank.get(node_id, 0.0)
+            dc = degree_centrality.get(node_id, 0.0)
+            
+            # Strip any pre-existing centrality lines from dense_summary
+            summary = n.get("dense_summary", "") or ""
+            lines = summary.split("\n")
+            if lines and "Centrality:" in lines[0]:
+                base_summary = "\n".join(lines[1:])
+            else:
+                base_summary = summary
+                
+            type_str = n.get("type", "module")
+            name_str = n.get("name", "")
+            
+            dense_summary = (
+                f"Type: {type_str} | Name: {name_str} | Centrality: PageRank={pr:.4f}, Degree={dc:.4f}\n"
+                f"{base_summary}"
+            )
+            
+            cursor.execute("""
+            UPDATE nodes
+            SET dense_summary = ?
+            WHERE project_path = ? AND id = ?
+            """, (dense_summary, project_path, node_id))
+            
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logging.getLogger(__name__).error(f"Failed to update centrality: {e}")
+    finally:
+        conn.close()
+
+
+def check_and_lazy_recalculate_centrality(nodes: List[Dict[str, Any]], project_path: str = None) -> List[Dict[str, Any]]:
+    """
+    Checks if PageRank is 0.0 for nodes (indicating placeholders).
+    If so, recalculates centrality synchronously (lazy load) and reloads nodes.
+    """
+    import re
+    if not nodes:
+        return nodes
+        
+    has_placeholders = False
+    for n in nodes:
+        summary = n.get("dense_summary", "") or ""
+        pr_match = re.search(r"PageRank=(\d+\.\d+)", summary)
+        if not pr_match or float(pr_match.group(1)) == 0.0:
+            has_placeholders = True
+            break
+            
+    if has_placeholders:
+        calculate_and_save_centrality(project_path)
+        from graphcode.db import load_graph_from_db
+        nodes, _, _ = load_graph_from_db(project_path)
+        
+    return nodes
+
+
 def get_top_hubs(limit: int = 15, project_path: str = None) -> List[Dict[str, Any]]:
     """
     Query highest centrality PageRank & Degree hub nodes from SQLite storage for specified/active project.
@@ -390,6 +484,8 @@ def get_top_hubs(limit: int = 15, project_path: str = None) -> List[Dict[str, An
     nodes, _, _ = load_graph_from_db(project_path)
     if not nodes:
         return []
+        
+    nodes = check_and_lazy_recalculate_centrality(nodes, project_path)
         
     def get_pagerank(n: Dict[str, Any]) -> float:
         summary = n.get("dense_summary", "")
@@ -415,6 +511,8 @@ def compress_topology_to_yaml(project_path: str = None) -> str:
     nodes, edges, _ = load_graph_from_db(project_path)
     if not nodes:
         return "No indexed topology found. Run index_workspace first."
+        
+    nodes = check_and_lazy_recalculate_centrality(nodes, project_path)
         
     yaml_str, _ = get_compressed_topological_map(nodes, edges, top_k=15)
     return yaml_str
@@ -521,9 +619,8 @@ def generate_graph_html(project_path: str = None) -> str:
     configures customized aesthetic node colors/labels/tooltips, and returns the interactive HTML visualization string using PyVis.
     """
     logger = logging.getLogger(__name__)
-    conn = None
     try:
-        from graphcode.db import get_db_connection, DB_FILE, get_active_project_path
+        from graphcode.db import DB_FILE, get_active_project_path, load_graph_from_db
         
         # Verify database file existence
         if not DB_FILE.exists():
@@ -539,32 +636,19 @@ def generate_graph_html(project_path: str = None) -> str:
             logger.error(msg)
             return _generate_error_html(msg)
             
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        # Check if nodes table exists
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'")
-        if not cursor.fetchone():
-            msg = "The 'nodes' table does not exist in the database. Run 'index_workspace' to initialize it."
-            logger.error(msg)
-            return _generate_error_html(msg)
-            
-        # Fetch all nodes (id, type, name, path, dense_summary)
-        cursor.execute("SELECT id, type, name, path, dense_summary FROM nodes WHERE project_path = ?", (project_path,))
-        nodes_rows = cursor.fetchall()
-        
-        # Fetch all edges (source, target, relationship)
-        cursor.execute("SELECT source, target, relationship AS relation FROM edges WHERE project_path = ?", (project_path,))
-        edges_rows = cursor.fetchall()
-        
-        if not nodes_rows:
+        # Unified graph loading
+        nodes_list, edges_list, _ = load_graph_from_db(project_path)
+        if not nodes_list:
             msg = f"The indexed codebase graph for project '{project_path}' is currently empty. Run 'index_workspace' first."
             logger.error(msg)
             return _generate_error_html(msg)
             
+        # Lazy recalculation of centrality if placeholders detected
+        nodes_list = check_and_lazy_recalculate_centrality(nodes_list, project_path)
+            
         # Initialize directed NetworkX graph
         G = nx.DiGraph()
-        for row in nodes_rows:
+        for row in nodes_list:
             G.add_node(
                 row["id"],
                 type=row["type"],
@@ -573,11 +657,11 @@ def generate_graph_html(project_path: str = None) -> str:
                 dense_summary=row["dense_summary"]
             )
             
-        for row in edges_rows:
+        for src, dst, rel in edges_list:
             G.add_edge(
-                row["source"],
-                row["target"],
-                relation=row["relation"]
+                src,
+                dst,
+                relation=rel
             )
             
         # Initialize PyVis directed network
@@ -645,7 +729,6 @@ def generate_graph_html(project_path: str = None) -> str:
         net.toggle_physics(True)
         net.set_options(json.dumps(options))
 
-        
         # Populate PyVis with nodes and distinct colors/hover tooltips
         for node_id, data in G.nodes(data=True):
             node_type = data.get("type", "").lower()
@@ -707,15 +790,8 @@ def generate_graph_html(project_path: str = None) -> str:
         html_content = net.generate_html(local=False, notebook=False)
         return html_content
         
-    except sqlite3.OperationalError as e:
-        msg = f"SQLite Database operational error: {str(e)}"
-        logger.error(msg, exc_info=True)
-        return _generate_error_html(msg)
     except Exception as e:
         msg = f"Unexpected error during codebase topology graph generation: {str(e)}"
         logger.error(msg, exc_info=True)
         return _generate_error_html(msg)
-    finally:
-        if conn:
-            conn.close()
 

@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import time
 from pathlib import Path
 from typing import List, Dict, Tuple, Any, Optional
 
@@ -11,9 +12,14 @@ def get_db_connection() -> sqlite3.Connection:
     if not CONFIG_DIR.exists():
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_DIR.chmod(0o700)
-    conn = sqlite3.connect(str(DB_FILE))
+    # Set a 30s timeout to gracefully handle concurrent write lock contention
+    conn = sqlite3.connect(str(DB_FILE), timeout=30.0)
     # Enable foreign keys
     conn.execute("PRAGMA foreign_keys = ON;")
+    # Enable WAL mode for concurrent readers and writers
+    conn.execute("PRAGMA journal_mode = WAL;")
+    # Optimize disk synchronization frequency for WAL mode
+    conn.execute("PRAGMA synchronous = NORMAL;")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -126,7 +132,7 @@ def clear_db(project_path: str = None):
     conn.commit()
     conn.close()
 
-def save_graph_to_db(nodes: List[Dict[str, Any]], edges: List[Tuple[str, str, str]], metadata: Dict[str, str], project_path: str = None):
+def save_graph_to_db(nodes: List[Dict[str, Any]], edges: List[Tuple[str, str, str]], metadata: Dict[str, str], project_path: str = None, file_registry_updates: List[Dict[str, Any]] = None):
     """Save the fully structured directed graph into the SQLite store inside a single transaction."""
     if not project_path:
         project_path = metadata.get("indexed_path") or "default_project"
@@ -174,6 +180,22 @@ def save_graph_to_db(nodes: List[Dict[str, Any]], edges: List[Tuple[str, str, st
         VALUES ('active_project_path', ?)
         """, (project_path,))
             
+        # Update file registry under the same ACID transaction if provided
+        if file_registry_updates:
+            last_modified = int(time.time())
+            for update in file_registry_updates:
+                cursor.execute("""
+                INSERT OR REPLACE INTO file_registry (project_path, file_path, last_modified, content_hash, editor_origin, sync_status)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """, (
+                    project_path,
+                    update["file_path"],
+                    last_modified,
+                    update["content_hash"],
+                    update["editor_origin"],
+                    update["sync_status"]
+                ))
+
         conn.commit()
     except Exception as e:
         conn.rollback()

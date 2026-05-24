@@ -196,22 +196,38 @@ def incrementally_sync_codebase(file_paths: List[str], project_path: str) -> boo
 
     # 3. Parse newly staged/modified files and add to parsed catalog
     editor_origin = os.environ.get("EDITOR_ORIGIN", "git-hook")
+    file_registry_updates = []
     for f in file_paths:
         abs_p = (proj_path_obj / f).resolve()
         content_hash = get_file_hash(abs_p)
         
         if not abs_p.exists():
             # File was deleted, log as approved deletion in registry
-            update_file_registry(project_path, f, "", editor_origin, "deleted")
+            file_registry_updates.append({
+                "file_path": f,
+                "content_hash": "",
+                "editor_origin": editor_origin,
+                "sync_status": "deleted"
+            })
             continue
             
         # Parse updated file
         parsed = parse_file(abs_p)
         if parsed:
             parsed_catalog[str(abs_p)] = parsed
-            update_file_registry(project_path, f, content_hash, editor_origin, "approved")
+            file_registry_updates.append({
+                "file_path": f,
+                "content_hash": content_hash,
+                "editor_origin": editor_origin,
+                "sync_status": "approved"
+            })
         else:
-            update_file_registry(project_path, f, content_hash, editor_origin, "ignored")
+            file_registry_updates.append({
+                "file_path": f,
+                "content_hash": content_hash,
+                "editor_origin": editor_origin,
+                "sync_status": "ignored"
+            })
 
     # 4. Build updated NetworkX graph
     parsed_files_list = list(parsed_catalog.values())
@@ -222,12 +238,10 @@ def incrementally_sync_codebase(file_paths: List[str], project_path: str) -> boo
     G = build_topology(parsed_files_list)
     G_compressed = compress_topology(G)
     
-    # Calculate fresh centrality measures
-    try:
-        pagerank = nx.pagerank(G_compressed, alpha=0.85)
-    except Exception:
-        pagerank = {node: 1.0 for node in G_compressed.nodes()}
-    degree_centrality = nx.degree_centrality(G_compressed)
+    # Defer heavy centrality calculations: use fast, placeholder default values.
+    # Recalculation will be offloaded to a background process or handled lazily.
+    pagerank = {node: 0.0 for node in G_compressed.nodes()}
+    degree_centrality = {node: 0.0 for node in G_compressed.nodes()}
     
     # Reassemble DB nodes and edges
     db_nodes = []
@@ -261,8 +275,8 @@ def incrementally_sync_codebase(file_paths: List[str], project_path: str) -> boo
     metadata["total_edges"] = str(len(db_edges))
     metadata["index_timestamp"] = str(time.time())
     
-    # Save back to SQLite
-    save_graph_to_db(db_nodes, db_edges, metadata, project_path)
+    # Save back to SQLite in a single atomic transaction
+    save_graph_to_db(db_nodes, db_edges, metadata, project_path, file_registry_updates=file_registry_updates)
     print(f"Incremental Sync Success: Re-indexed structure is now composed of {len(db_nodes)} nodes and {len(db_edges)} edges.")
     return True
 
@@ -270,6 +284,7 @@ def main():
     parser = argparse.ArgumentParser(description="GraphCode pre-commit hook permission & sync controller.")
     parser.add_argument("--files", nargs="*", default=[], help="List of staged/modified file paths.")
     parser.add_argument("--project-path", default=None, help="Absolute path of active project.")
+    parser.add_argument("--recalculate-centrality", action="store_true", help="Recalculate centrality metrics in the background.")
     
     args = parser.parse_args()
     
@@ -281,6 +296,15 @@ def main():
         proj_path_str = os.getcwd()
         
     project_path = Path(proj_path_str).resolve()
+
+    # Handle asynchronous centrality recalculation argument
+    if args.recalculate_centrality:
+        try:
+            from graphcode.analyzer import calculate_and_save_centrality
+            calculate_and_save_centrality(str(project_path))
+        except Exception as e:
+            print(f"Error recalculating centrality: {e}", file=sys.stderr)
+        sys.exit(0)
     
     # If no files specified, fetch dynamically from git status
     files = args.files
@@ -321,6 +345,19 @@ def main():
         parsable_files = [f for f in files if Path(f).suffix.lower() in (".py", ".js", ".ts", ".jsx", ".tsx", ".php", ".java")]
         if parsable_files:
             incrementally_sync_codebase(parsable_files, str(project_path))
+            
+            # Spawn a detached background process to recalculate centrality metrics asynchronously
+            import subprocess
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-m", "graphcode.sync_controller", "--recalculate-centrality", "--project-path", str(project_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True
+                )
+            except Exception as bg_err:
+                print(f"Warning: Failed to launch background centrality recalculation: {bg_err}", file=sys.stderr)
         else:
             print("No supported structural codebase source files were modified. Sync complete.")
     except Exception as e:
