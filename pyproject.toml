@@ -26,6 +26,7 @@ dependencies = [
 
 [project.scripts]
 graphcode = "graphcode.cli:app"
+graphcode-mcp = "graphcode.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
